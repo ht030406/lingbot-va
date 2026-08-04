@@ -374,6 +374,27 @@ NGPU=8 CONFIG_NAME='robotwin_train' bash script/run_va_posttrain.sh
 NGPU=8 CONFIG_NAME='libero_train' bash script/run_va_posttrain.sh
 ```
 
+### Huawei Ascend NPU smoke training
+
+The Ascend post-training path uses HCCL, FSDP2, and Ascend fused attention.
+Install the matching `torch`/`torch_npu` pair first, then install
+`requirements-ascend.txt`. To run the validated 10-step LIBERO smoke test:
+
+```bash
+conda activate lingbotva
+cd /workspace/lingbot-va
+
+# This host had physical devices 0-7 occupied, so 8-15 were selected.
+export ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
+NGPU=8 NUM_STEPS=10 bash script/run_va_posttrain_npu_smoke.sh
+```
+
+The default paths in the smoke script match the local model and LIBERO data
+used for validation. Override `MODEL_PATH`, `DATASET_PATH`, `EMPTY_EMB_PATH`,
+`SAVE_ROOT`, or `LOG_DIR` for another machine. See
+[`ASCEND_NPU_MIGRATION.md`](ASCEND_NPU_MIGRATION.md) for package versions,
+implementation details, validation evidence, and known scope.
+
 For better training performance, use a larger global batch size (e.g., 32, 64). If you have limited GPU resources, you can increase `gradient_accumulation_steps` to achieve a larger effective batch size.
 
 

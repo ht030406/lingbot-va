@@ -1,0 +1,14 @@
+# Ascend post-training dependencies validated in the lingbotva environment.
+# Install torch 2.9.0 and torch_npu 2.9.0.post2 from matching Ascend wheels
+# before installing this file. torchvision and flash-attn are not required.
+diffusers==0.39.0
+transformers==4.55.2
+accelerate==1.11.0
+einops==0.8.2
+easydict==1.13
+numpy==2.2.6
+scipy==1.15.3
+pyarrow==25.0.0
+safetensors==0.8.0
+tqdm==4.70.0
+matplotlib==3.10.9

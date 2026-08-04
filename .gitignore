@@ -1,1 +1,5 @@
 *.pyc
+model/
+.gitignore
+.vscode
+train_out/

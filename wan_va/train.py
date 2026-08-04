@@ -1,9 +1,9 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import argparse
 import os
+import random
 import sys
 from pathlib import Path
-import wandb
 
 import torch
 import torch.distributed as dist
@@ -24,10 +24,14 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from configs import VA_CONFIGS
 from distributed.fsdp import shard_model, apply_ac
 from distributed.util import (
-    _configure_model, 
-    init_distributed, 
-    dist_mean, 
-    dist_max
+    _configure_model,
+    accelerator_device,
+    empty_cache,
+    init_distributed,
+    resolve_device_type,
+    synchronize,
+    dist_mean,
+    dist_max,
 )
 from einops import rearrange
 from modules.utils import (
@@ -50,6 +54,8 @@ import gc
 class Trainer:
     def __init__(self, config):
         if config.enable_wandb and config.rank == 0:
+            import wandb
+
             wandb.login(host=os.environ['WANDB_BASE_URL'], key=os.environ['WANDB_API_KEY'])
             self.wandb = wandb
             self.wandb.init(
@@ -64,7 +70,7 @@ class Trainer:
             logger.info("WandB logging enabled")
         self.step = 0
         self.config = config
-        self.device = torch.device(f"cuda:{config.local_rank}")
+        self.device = accelerator_device(config.device_type, config.local_rank)
         self.dtype = config.param_dtype
         self.patch_size = config.patch_size
 
@@ -81,11 +87,16 @@ class Trainer:
         else:
             transformer_path = os.path.join(config.wan22_pretrained_model_name_or_path, 'transformer')
 
+        train_attn_mode = getattr(
+            config,
+            "train_attn_mode",
+            "npu" if config.device_type == "npu" else "flex",
+        )
         self.transformer = load_transformer(
             transformer_path,
             torch_dtype=torch.float32,
             torch_device='cpu',
-            attn_mode="flex"
+            attn_mode=train_attn_mode,
         )
 
         logger.info("Setting up activation checkpointing ...")
@@ -104,14 +115,23 @@ class Trainer:
         self.transformer.requires_grad_(True)
 
         # Optimizer
-        self.optimizer = torch.optim.AdamW(
-            [p for p in self.transformer.parameters() if p.requires_grad],
+        optimizer_kwargs = dict(
             lr=config.learning_rate,
             betas=(config.beta1, config.beta2),
             eps=1e-8,
             weight_decay=config.weight_decay,
-            fused=True,
+        )
+        trainable_parameters = [
+            p for p in self.transformer.parameters() if p.requires_grad
+        ]
+        # torch_npu.optim.NpuFusedAdamW calls get_npu_format on parameters,
+        # which has no DTensor sharding rule in torch_npu 2.9. Use the
+        # standard single-tensor path for FSDP2 compatibility on NPU.
+        self.optimizer = torch.optim.AdamW(
+            trainable_parameters,
+            fused=(config.device_type == "cuda"),
             foreach=False,
+            **optimizer_kwargs,
         )
 
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, 
@@ -140,8 +160,12 @@ class Trainer:
         self.train_scheduler_action = FlowMatchScheduler(shift=self.config.action_snr_shift, sigma_min=0.0, extra_one_step=True)
         self.train_scheduler_action.set_timesteps(1000, training=True)
 
-        self.save_dir = Path(config.save_root) / "checkpoints"
+        self.output_dir = Path(config.save_root)
+        self.save_dir = self.output_dir / "checkpoints"
         self.save_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_path = self.output_dir / "metrics.jsonl"
+        if self.config.rank == 0:
+            self.metrics_path.write_text("", encoding="utf-8")
 
         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
         self.train_loader_iter = None
@@ -301,10 +325,8 @@ class Trainer:
         
         should_sync = (batch_idx + 1) % self.gradient_accumulation_steps == 0
         
-        if not should_sync:
-            self.transformer.set_requires_gradient_sync(False)
-        else:
-            self.transformer.set_requires_gradient_sync(True)
+        if hasattr(self.transformer, "set_requires_gradient_sync"):
+            self.transformer.set_requires_gradient_sync(should_sync)
 
         output = self.transformer(input_dict, train_mode=True)
         latent_loss, action_loss = self.compute_loss(input_dict, output)
@@ -464,13 +486,24 @@ class Trainer:
                 accumulated_action_losses = []
                 step_in_accumulation = 0
 
-                torch.cuda.synchronize()
+                synchronize(self.config.device_type)
                 if self.step % self.config.gc_interval == 0:
-                    torch.cuda.empty_cache()
+                    empty_cache(self.config.device_type)
                     gc.collect()
 
                 if self.config.rank == 0:
                     total_norm = losses['total_norm']
+                    metrics = {
+                        'step': self.step,
+                        'latent_loss': latent_loss_show,
+                        'action_loss': action_loss_show,
+                        'max_latent_loss': max_latent_loss_show,
+                        'max_action_loss': max_action_loss_show,
+                        'grad_norm': total_norm.item(),
+                        'lr': lr,
+                    }
+                    with self.metrics_path.open('a', encoding='utf-8') as metrics_file:
+                        metrics_file.write(json.dumps(metrics) + '\n')
                     progress_bar.n += 1
                     progress_bar.set_postfix({
                         'latent_loss': f'{latent_loss_show:.4f}',
@@ -511,11 +544,33 @@ def run(args):
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
 
-    init_distributed(world_size, local_rank, rank)
+    device_type = resolve_device_type(args.device_type)
+    init_distributed(world_size, local_rank, rank, device_type=device_type)
 
     config.rank = rank
     config.local_rank = local_rank
     config.world_size = world_size
+    config.device_type = device_type
+
+    random.seed(args.seed + rank)
+    torch.manual_seed(args.seed + rank)
+
+    if args.pretrained_model_path is not None:
+        config.wan22_pretrained_model_name_or_path = args.pretrained_model_path
+    if args.dataset_path is not None:
+        config.dataset_path = args.dataset_path
+    if args.empty_emb_path is not None:
+        config.empty_emb_path = args.empty_emb_path
+    if args.num_steps is not None:
+        config.num_steps = args.num_steps
+    if args.gradient_accumulation_steps is not None:
+        config.gradient_accumulation_steps = args.gradient_accumulation_steps
+    if args.num_workers is not None:
+        config.load_worker = args.num_workers
+    if args.dataset_init_workers is not None:
+        config.dataset_init_workers = args.dataset_init_workers
+    if args.disable_wandb:
+        config.enable_wandb = False
 
     if args.save_root is not None:
         config.save_root = args.save_root
@@ -543,6 +598,21 @@ def main():
         default=None,
         help="Root directory for saving checkpoints",
     )
+    parser.add_argument(
+        "--device-type",
+        choices=("auto", "npu", "cuda"),
+        default="auto",
+        help="Training accelerator; auto prefers Ascend NPU when available",
+    )
+    parser.add_argument("--pretrained-model-path", type=str, default=None)
+    parser.add_argument("--dataset-path", type=str, default=None)
+    parser.add_argument("--empty-emb-path", type=str, default=None)
+    parser.add_argument("--num-steps", type=int, default=None)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--dataset-init-workers", type=int, default=None)
+    parser.add_argument("--disable-wandb", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
 
     args = parser.parse_args()
     run(args)

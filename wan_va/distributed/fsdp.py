@@ -35,7 +35,7 @@ def shard_model(model,
     return model
 
 
-def free_model(model):
+def free_model(model, device_type="cuda"):
     del model
     gc.collect()
-    torch.cuda.empty_cache()
+    getattr(torch, device_type).empty_cache()

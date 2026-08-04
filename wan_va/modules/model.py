@@ -28,8 +28,11 @@ from functools import partial
 
 try:
     from flash_attn_interface import flash_attn_func
-except:
-    from flash_attn import flash_attn_func
+except ImportError:
+    try:
+        from flash_attn import flash_attn_func
+    except ImportError:
+        flash_attn_func = None
 
 __all__ = ['WanTransformer3DModel']
 
@@ -199,6 +202,184 @@ class FlexAttnFunc(nn.Module):
         mask = and_masks(mask, seq_mask)
         mask = and_masks(mask, partial(block_window_mask, window_size=window_size))
         return mask
+
+
+class NPUAttnFunc(nn.Module):
+    """Ascend fused attention with the same masks used by FlexAttention."""
+
+    attention_mask: ClassVar[torch.Tensor] = None
+    cross_attention_mask: ClassVar[torch.Tensor] = None
+    permutation: ClassVar[torch.Tensor] = None
+    full_sequence_length: ClassVar[int] = 0
+    pre_tokens: ClassVar[int] = 0
+    next_tokens: ClassVar[int] = 0
+
+    def __init__(self, is_cross=False):
+        super().__init__()
+        self.is_cross = is_cross
+
+    def forward(self, query, key, value, dtype=torch.bfloat16):
+        try:
+            import torch_npu
+        except ImportError as exc:
+            raise RuntimeError(
+                "attn_mode='npu' requires a matching torch_npu installation"
+            ) from exc
+
+        if query.device.type != "npu":
+            raise RuntimeError("attn_mode='npu' requires query tensors on an NPU")
+        if query.shape[0] != 1:
+            raise ValueError("NPU training attention expects the flattened batch dimension to be 1")
+
+        permutation = NPUAttnFunc.permutation
+        if permutation is None:
+            raise RuntimeError("NPU attention mask was not initialized")
+
+        query = query.index_select(1, permutation)
+        if not self.is_cross:
+            key = key.index_select(1, permutation)
+            value = value.index_select(1, permutation)
+
+        half_dtypes = (torch.float16, torch.bfloat16)
+        query = query if query.dtype in half_dtypes else query.to(dtype)
+        key = key if key.dtype in half_dtypes else key.to(dtype)
+        value = value if value.dtype in half_dtypes else value.to(dtype)
+        query = query.to(value.dtype)
+        key = key.to(value.dtype)
+
+        attention_mask = (
+            NPUAttnFunc.cross_attention_mask
+            if self.is_cross
+            else NPUAttnFunc.attention_mask
+        )
+        sparse_mode = 1 if self.is_cross else 0
+        output = torch_npu.npu_fusion_attention(
+            query,
+            key,
+            value,
+            head_num=query.shape[2],
+            input_layout="BSND",
+            atten_mask=attention_mask,
+            scale=query.shape[-1] ** -0.5,
+            keep_prob=1.0,
+            pre_tockens=NPUAttnFunc.pre_tokens,
+            next_tockens=NPUAttnFunc.next_tokens,
+            sparse_mode=sparse_mode,
+        )[0]
+
+        result = output.new_zeros(
+            (output.shape[0], NPUAttnFunc.full_sequence_length,
+             output.shape[2], output.shape[3])
+        )
+        # The padded training tokens are excluded from attention and remain zero.
+        result.index_copy_(1, permutation, output)
+        return result
+
+    @staticmethod
+    @torch.no_grad()
+    def init_mask(
+        latent_shape,
+        action_shape,
+        padded_length,
+        chunk_size,
+        window_size,
+        patch_size,
+        device,
+    ):
+        B, _, L_F, L_H, L_W = latent_shape
+        _, _, A_F, A_H, A_W = action_shape
+
+        latent_seq_id = (
+            torch.arange(B)[:, None, None, None]
+            .expand(-1, L_F // patch_size[0], L_H // patch_size[1], L_W // patch_size[2])
+            .flatten()
+        )
+        action_seq_id = (
+            torch.arange(B)[:, None, None, None]
+            .expand(-1, A_F, A_H, A_W)
+            .flatten()
+        )
+        seq_ids = torch.cat([latent_seq_id] * 2 + [action_seq_id] * 2)
+
+        latent_frame_id = (
+            torch.arange(L_F)[None, :, None, None]
+            .expand(B, -1, L_H // patch_size[1], L_W // patch_size[2])
+            .flatten()
+        )
+        action_frame_id = (
+            torch.arange(A_F)[None, :, None, None]
+            .expand(B, -1, A_H, A_W)
+            .flatten()
+        )
+        frame_ids = torch.cat(
+            [latent_frame_id // chunk_size * 2] * 2
+            + [action_frame_id // chunk_size * 2 + 1] * 2
+        )
+        noise_ids = torch.cat(
+            [
+                torch.zeros_like(latent_frame_id),
+                torch.ones_like(latent_frame_id),
+                torch.zeros_like(action_frame_id),
+                torch.ones_like(action_frame_id),
+            ]
+        )
+
+        max_frame = int(frame_ids.max().item()) + 1
+        sort_key = seq_ids * ((max_frame + 1) * 2) + frame_ids * 2 + noise_ids
+        permutation = torch.argsort(sort_key, stable=True)
+        ordered_seq = seq_ids[permutation]
+        ordered_frame = frame_ids[permutation]
+        ordered_noise = noise_ids[permutation]
+
+        # Conservative band bounds let the NPU kernel skip work outside the
+        # local frame window; the boolean mask below carries the exact policy.
+        left = 0
+        pre_tokens = 0
+        next_tokens = 0
+        for right in range(len(ordered_frame)):
+            while (
+                ordered_seq[left] != ordered_seq[right]
+                or ordered_frame[left] < ordered_frame[right] - window_size
+            ):
+                left += 1
+            pre_tokens = max(pre_tokens, right - left)
+
+            same_frame_end = right
+            while (
+                same_frame_end + 1 < len(ordered_frame)
+                and ordered_seq[same_frame_end + 1] == ordered_seq[right]
+                and ordered_frame[same_frame_end + 1] == ordered_frame[right]
+            ):
+                same_frame_end += 1
+            next_tokens = max(next_tokens, same_frame_end - right)
+
+        ordered_seq = ordered_seq.to(device)
+        ordered_frame = ordered_frame.to(device)
+        ordered_noise = ordered_noise.to(device)
+
+        q_seq = ordered_seq[:, None]
+        kv_seq = ordered_seq[None, :]
+        q_frame = ordered_frame[:, None]
+        kv_frame = ordered_frame[None, :]
+        q_noise = ordered_noise[:, None]
+        kv_noise = ordered_noise[None, :]
+
+        clean_to_clean = (q_noise == 1) & (kv_noise == 1) & (kv_frame <= q_frame)
+        noise_to_clean = (q_noise == 0) & (kv_noise == 1) & (kv_frame < q_frame)
+        noise_to_noise = (q_noise == 0) & (kv_noise == 0) & (kv_frame == q_frame)
+        allowed = clean_to_clean | noise_to_clean | noise_to_noise
+        allowed &= q_seq == kv_seq
+        allowed &= (q_frame - kv_frame).abs() <= window_size
+
+        text_seq_ids = torch.arange(B, device=device).repeat_interleave(512)
+        cross_allowed = ordered_seq[:, None] == text_seq_ids[None, :]
+
+        NPUAttnFunc.attention_mask = (~allowed).contiguous()
+        NPUAttnFunc.cross_attention_mask = (~cross_allowed).contiguous()
+        NPUAttnFunc.permutation = permutation.to(device)
+        NPUAttnFunc.full_sequence_length = len(seq_ids) + padded_length
+        NPUAttnFunc.pre_tokens = pre_tokens
+        NPUAttnFunc.next_tokens = next_tokens
        
 class WanTimeTextImageEmbedding(nn.Module):
 
@@ -277,11 +458,18 @@ class WanRotaryPosEmbed(nn.Module):
 
     def forward(self, grid_ids):
         with torch.no_grad():
-            f_freqs = grid_ids[:, 0, :].unsqueeze(-1) * self.f_freqs_base.to(grid_ids.device)
-            h_freqs = grid_ids[:, 1, :].unsqueeze(-1) * self.h_freqs_base.to(grid_ids.device)
-            w_freqs = grid_ids[:, 2, :].unsqueeze(-1) * self.w_freqs_base.to(grid_ids.device)
+            base_dtype = torch.float32 if grid_ids.device.type == "npu" else None
+            f_base = self.f_freqs_base.to(device=grid_ids.device, dtype=base_dtype)
+            h_base = self.h_freqs_base.to(device=grid_ids.device, dtype=base_dtype)
+            w_base = self.w_freqs_base.to(device=grid_ids.device, dtype=base_dtype)
+            f_freqs = grid_ids[:, 0, :].unsqueeze(-1) * f_base
+            h_freqs = grid_ids[:, 1, :].unsqueeze(-1) * h_base
+            w_freqs = grid_ids[:, 2, :].unsqueeze(-1) * w_base
             freqs = torch.cat([f_freqs, h_freqs, w_freqs], dim=-1).float()
-            freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
+            if grid_ids.device.type == "npu":
+                freqs_cis = torch.stack((freqs.cos(), freqs.sin()), dim=-1)
+            else:
+                freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
 
         return freqs_cis
 
@@ -302,12 +490,18 @@ class WanAttention(torch.nn.Module):
         if attn_mode == 'torch':
             self.attn_op = custom_sdpa
         elif attn_mode == 'flashattn':
+            if flash_attn_func is None:
+                raise RuntimeError(
+                    "attn_mode='flashattn' requires flash-attn to be installed"
+                )
             self.attn_op = flash_attn_func
         elif attn_mode == 'flex':
             self.attn_op = FlexAttnFunc(cross_attention_dim_head is not None)
+        elif attn_mode == 'npu':
+            self.attn_op = NPUAttnFunc(cross_attention_dim_head is not None)
         else:
             raise ValueError(
-                f"Unsupported attention mode: {attn_mode}, only support torch and flashattn"
+                f"Unsupported attention mode: {attn_mode}; expected torch, flashattn, flex, or npu"
             )
 
         self.inner_dim = dim_head * heads
@@ -432,10 +626,24 @@ class WanAttention(torch.nn.Module):
         if rotary_emb is not None:
 
             def apply_rotary_emb(x, freqs):
-                x_out = torch.view_as_complex(
-                    x.to(torch.float64).reshape(x.shape[0], x.shape[1],
-                                                x.shape[2], -1, 2))
-                x_out = torch.view_as_real(x_out * freqs).flatten(3)
+                if freqs.is_complex():
+                    x_out = torch.view_as_complex(
+                        x.to(torch.float64).reshape(
+                            x.shape[0], x.shape[1], x.shape[2], -1, 2
+                        )
+                    )
+                    x_out = torch.view_as_real(x_out * freqs).flatten(3)
+                else:
+                    x_pair = x.float().reshape(
+                        x.shape[0], x.shape[1], x.shape[2], -1, 2
+                    )
+                    x_real, x_imag = x_pair.unbind(dim=-1)
+                    cos, sin = freqs.unbind(dim=-1)
+                    x_out = torch.stack(
+                        (x_real * cos - x_imag * sin,
+                         x_real * sin + x_imag * cos),
+                        dim=-1,
+                    ).flatten(3)
                 return x_out.to(x.dtype)
             query = apply_rotary_emb(query, rotary_emb)
             key = apply_rotary_emb(key, rotary_emb)
@@ -616,6 +824,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         """
         super().__init__()
         self.patch_size = patch_size
+        self.attn_mode = attn_mode
         self.num_attention_heads = num_attention_heads
         self.attention_head_dim = attention_head_dim
         inner_dim = num_attention_heads * attention_head_dim
@@ -752,7 +961,12 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         total_length = hidden_states.shape[1]
         padded_length = (128 - total_length % 128) % 128
         hidden_states = F.pad(hidden_states, (0, 0, 0, padded_length))
-        rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
+        if rotary_emb.is_complex():
+            rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
+        else:
+            rotary_emb = F.pad(
+                rotary_emb, (0, 0, 0, 0, 0, 0, 0, padded_length)
+            )
         temb = F.pad(temb, (0, 0, 0, padded_length))
         timestep_proj = F.pad(timestep_proj, (0, 0, 0, 0, 0, padded_length))
 
@@ -762,14 +976,14 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                       condition_action_hidden_states.shape[1],
                       padded_length]
 
-        FlexAttnFunc.init_mask(latent_dict['noisy_latents'].shape, 
-                               action_dict['noisy_latents'].shape, 
-                               padded_length, 
-                               input_dict["chunk_size"],
-                               window_size=input_dict['window_size'],
-                               patch_size=self.patch_size,
-                               device=hidden_states.device
-                               )
+        attention_cls = NPUAttnFunc if self.attn_mode == "npu" else FlexAttnFunc
+        attention_cls.init_mask(latent_dict['noisy_latents'].shape,
+                                action_dict['noisy_latents'].shape,
+                                padded_length,
+                                input_dict["chunk_size"],
+                                window_size=input_dict['window_size'],
+                                patch_size=self.patch_size,
+                                device=hidden_states.device)
 
         for block in self.blocks:
             hidden_states = block(hidden_states,
